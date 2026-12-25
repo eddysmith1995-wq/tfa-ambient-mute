@@ -3,21 +3,20 @@ package com.tfaambientmute;
 import javax.inject.Inject;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
-import net.runelite.api.Preferences;
 import net.runelite.api.WorldView;
-import net.runelite.api.events.ClientTick;
+import net.runelite.api.events.AmbientSoundChanged;
+import net.runelite.api.events.AmbientSoundEffectCreated;
+import net.runelite.api.events.AreaSoundEffectPlayed;
 import net.runelite.api.events.GameStateChanged;
-import net.runelite.api.events.GameTick;
 import net.runelite.client.callback.ClientThread;
-import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 
 /**
- * Entering The Fractured Archive resets the "Area sounds" slider to the "Sound effects" level,
- * even when area sounds were muted. This plugin holds the slider at zero for as long as the
- * player is in the raid, then puts it back to whatever it was before.
+ * Entering The Fractured Archive turns area sounds back on, even when the player has them muted.
+ * The volume itself is the game's to control, so this blocks every sound that the area sound volume
+ * covers while the player is in the raid. The Music plugin mutes sounds in the same way.
  */
 @PluginDescriptor(
 	name = "TFA Ambient Mute",
@@ -26,165 +25,87 @@ import net.runelite.client.plugins.PluginDescriptor;
 )
 public class TfaAmbientMutePlugin extends Plugin
 {
-	static final String CONFIG_GROUP = "tfaambientmute";
-	static final String SAVED_VOLUME_KEY = "savedAreaVolume";
-
-	/** Game ticks a volume must hold outside the raid before it counts as the player's own setting. */
-	static final int SETTLE_TICKS = 5;
-
-	private static final int UNKNOWN = -1;
-
 	@Inject
 	private Client client;
 
 	@Inject
 	private ClientThread clientThread;
 
-	@Inject
-	private ConfigManager configManager;
-
-	private boolean muting;
-
-	/** The player's own area volume, restored when the raid ends. */
-	private int normalVolume = UNKNOWN;
-
-	private int candidateVolume = UNKNOWN;
-	private int candidateTicks;
-
 	@Override
 	protected void startUp()
 	{
-		clientThread.invoke(this::resumeIfInterrupted);
+		clientThread.invoke(() ->
+		{
+			if (reloadScene())
+			{
+				client.setAmbientSound(null);
+			}
+		});
 	}
 
 	@Override
 	protected void shutDown()
 	{
+		// Braces matter: as a method reference this would be retried until it returned true
 		clientThread.invoke(() ->
 		{
-			stopMuting();
-			normalVolume = UNKNOWN;
+			reloadScene();
 		});
 	}
 
+	/** Sounds from players, npcs and the environment. */
+	@Subscribe
+	public void onAreaSoundEffectPlayed(AreaSoundEffectPlayed event)
+	{
+		if (inFracturedArchive())
+		{
+			event.consume();
+		}
+	}
+
+	/** The looping background sound of a room. */
+	@Subscribe
+	public void onAmbientSoundChanged(AmbientSoundChanged event)
+	{
+		if (event.getAmbientSound() != null && inFracturedArchive())
+		{
+			client.setAmbientSound(null);
+		}
+	}
+
+	/** Looping sounds attached to scenery. */
+	@Subscribe
+	public void onAmbientSoundEffectCreated(AmbientSoundEffectCreated event)
+	{
+		if (inFracturedArchive())
+		{
+			event.getWorldView().getAmbientSoundEffects().clear();
+		}
+	}
+
+	/** Catches anything that was set while the room was still loading. */
 	@Subscribe
 	public void onGameStateChanged(GameStateChanged event)
 	{
-		if (event.getGameState() == GameState.LOGGED_IN)
+		if (event.getGameState() == GameState.LOGGED_IN && inFracturedArchive())
 		{
-			// Fires as soon as a new area has loaded, so there is no wait for the next game tick
-			update();
-		}
-		else if (event.getGameState() == GameState.LOGIN_SCREEN)
-		{
-			stopMuting();
-		}
-	}
-
-	@Subscribe
-	public void onGameTick(GameTick event)
-	{
-		update();
-	}
-
-	/** Runs every 20 ms, so if the game turns area sounds back on mid-raid it is undone at once. */
-	@Subscribe
-	public void onClientTick(ClientTick event)
-	{
-		if (muting)
-		{
-			mute();
+			client.getTopLevelWorldView().getAmbientSoundEffects().clear();
+			if (client.getAmbientSound() != null)
+			{
+				client.setAmbientSound(null);
+			}
 		}
 	}
 
-	private void update()
+	/** Reloads the room so that turning the plugin on or off mid-raid takes effect straight away. */
+	private boolean reloadScene()
 	{
-		if (client.getGameState() != GameState.LOGGED_IN)
+		if (client.getGameState() != GameState.LOGGED_IN || !inFracturedArchive())
 		{
-			return;
+			return false;
 		}
-
-		if (inFracturedArchive())
-		{
-			startMuting();
-		}
-		else
-		{
-			stopMuting();
-			trackNormalVolume();
-		}
-	}
-
-	private void startMuting()
-	{
-		if (muting)
-		{
-			return;
-		}
-
-		if (normalVolume == UNKNOWN)
-		{
-			normalVolume = candidateVolume != UNKNOWN
-				? candidateVolume
-				: client.getPreferences().getAreaSoundEffectVolume();
-		}
-
-		// Saved to disk so that closing the client mid-raid can't leave area sounds stuck at zero
-		configManager.setConfiguration(CONFIG_GROUP, SAVED_VOLUME_KEY, normalVolume);
-		muting = true;
-		mute();
-	}
-
-	private void stopMuting()
-	{
-		if (!muting)
-		{
-			return;
-		}
-
-		muting = false;
-		client.getPreferences().setAreaSoundEffectVolume(normalVolume);
-		configManager.unsetConfiguration(CONFIG_GROUP, SAVED_VOLUME_KEY);
-		candidateVolume = UNKNOWN;
-		candidateTicks = 0;
-	}
-
-	private void mute()
-	{
-		Preferences preferences = client.getPreferences();
-		if (preferences != null && preferences.getAreaSoundEffectVolume() != 0)
-		{
-			preferences.setAreaSoundEffectVolume(0);
-		}
-	}
-
-	/** If the client was closed mid-raid, carry on as if still inside; the next login sorts it out. */
-	private void resumeIfInterrupted()
-	{
-		Integer saved = configManager.getConfiguration(CONFIG_GROUP, SAVED_VOLUME_KEY, Integer.class);
-		if (saved != null)
-		{
-			normalVolume = saved;
-			muting = true;
-		}
-	}
-
-	/**
-	 * Remember the volume used outside the raid. It has to hold for a few ticks first, because the
-	 * game may reset the slider just before the raid loads and that value must not be remembered.
-	 */
-	private void trackNormalVolume()
-	{
-		int volume = client.getPreferences().getAreaSoundEffectVolume();
-		if (volume != candidateVolume)
-		{
-			candidateVolume = volume;
-			candidateTicks = 0;
-		}
-		else if (candidateTicks < SETTLE_TICKS && ++candidateTicks == SETTLE_TICKS)
-		{
-			normalVolume = volume;
-		}
+		client.setGameState(GameState.LOADING);
+		return true;
 	}
 
 	private boolean inFracturedArchive()
